@@ -59,10 +59,11 @@ class WordleSolver:
 
 
 if __name__ == "__main__":
+    start = time.time()
     solver = WordleSolver()
     answer = np.random.choice(solver.hidden_words)  #'vomit' #
 
-    start = time.time()
+    
     for cnt in range(6):
         print(f"Round {cnt + 1}:")
         guess = solver.guess()

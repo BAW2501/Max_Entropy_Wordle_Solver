@@ -1,123 +1,75 @@
 import time
-from typing import Optional
 import numpy as np
 
-WORD_LEN = 5
-GREEN, YELLOW = 2, 1
-N_PATTERNS = 3 ** WORD_LEN  # 243
+POW3 = np.array([81, 27, 9, 3, 1], dtype=np.uint8)
+
+
+def encode(words):
+    """(N,) array of 5-letter strings -> (N, 5) uint8 array."""
+    return np.frombuffer("".join(words).encode("ascii"), np.uint8).reshape(-1, 5)
+
+
+def patterns(guesses, answers, chunk=256):
+    """Pattern code (0..242) for every guess/answer pair."""
+    out = np.empty((len(guesses), len(answers)), np.uint8)
+    a = [answers[:, j] for j in range(5)]
+    for s in range(0, len(guesses), chunk):
+        g = guesses[s : s + chunk]
+        green = [g[:, i, None] == a[i] for i in range(5)]
+        free = [~x for x in green]  # answer letters not yet used
+        code = sum(x * (2 * p) for x, p in zip(green, POW3))
+        for i in range(5):
+            taken = green[i].copy()  # greens can't also be yellow
+            for j in range(5):
+                m = (g[:, i, None] == a[j]) & free[j] & ~taken
+                free[j] ^= m
+                taken |= m
+            code += (taken & ~green[i]) * POW3[i]
+        out[s : s + chunk] = code
+    return out
 
 
 class WordleSolver:
-    """
-    Entropy-maximizing Wordle solver.
-
-    Vectorization idea: the pattern between a fixed guess and a fixed answer
-    never changes between rounds, so it's wasteful to recompute it every
-    round. Instead we build the full (guesses x candidate-answers) pattern
-    matrix once -- lazily, on first use, not in __init__ -- and every round
-    after that is just slicing + counting that cached matrix.
-    """
-
-    __slots__ = ("all_words", "hidden_words", "_word_to_idx", "_pattern", "_alive")
-
     def __init__(self):
-        self.all_words = np.loadtxt("data/english-all.txt", dtype=str)
-        self.hidden_words = np.loadtxt("data/english-hidden.txt", dtype=str)
-        self._word_to_idx = {w: i for i, w in enumerate(self.all_words)}
-        self._pattern = None  # built lazily -- see `pattern_matrix` below
-        self._alive = np.ones(len(self.hidden_words), dtype=bool)
+        self.words = np.loadtxt("data/english-all.txt", dtype=str)
+        self.hidden = np.loadtxt("data/english-hidden.txt", dtype=str)
+        self.word_codes = encode(self.words)
+        hidden_codes = encode(self.hidden)
+        self.P = patterns(self.word_codes, hidden_codes)  # can be cached to go faster
+        self.rows = np.arange(len(self.words))  # allowed guesses
+        self.cols = np.arange(len(self.hidden))  # possible answers
 
-    # ---- scalar reference implementation (used once per round, to score the real answer) ----
+    def entropies(self, chunk=512):
+        n = len(self.cols)
+        c = np.arange(n + 1, dtype=np.float64)
+        clogc = c * np.log2(np.maximum(c, 1))  # lookup table
+        out = np.empty(len(self.rows))
+        for s in range(0, len(self.rows), chunk):
+            r = self.rows[s : s + chunk]
+            block = self.P[np.ix_(r, self.cols)].astype(np.int32)
+            block += 243 * np.arange(len(r), dtype=np.int32)[:, None]
+            counts = np.bincount(block.ravel(), minlength=243 * len(r))
+            out[s : s + len(r)] = np.log2(n) - clogc[counts].reshape(-1, 243).sum(1) / n
+        return out
 
-    @staticmethod
-    def comb_index(hyp: str, ans: str) -> int:
-        remaining :list[Optional[str]] = list(ans)
-        for i in range(WORD_LEN):  # lock in greens first
-            if hyp[i] == ans[i]:
-                remaining[i] = None
-        index = 0
-        for i in range(WORD_LEN):
-            if hyp[i] == ans[i]:
-                index += GREEN * 3 ** (WORD_LEN - 1 - i)
-            elif hyp[i] in remaining:  # yellow, consuming what's left
-                index += YELLOW * 3 ** (WORD_LEN - 1 - i)
-                remaining[remaining.index(hyp[i])] = None
-        return index
+    def guess(self):
+        return self.words[self.rows[np.argmax(self.entropies())]]
 
-    @staticmethod
-    def evaluate(hyp: str, ans: str) -> str:
-        return np.base_repr(WordleSolver.comb_index(hyp, ans), 3).rjust(WORD_LEN, "0")
+    def evaluate(self, hyp, ans):
+        code = patterns(encode([hyp]), encode([ans]))[0, 0]
+        return np.base_repr(code, 3).rjust(5, "0")
 
-    # ---- vectorized pattern matrix: the part worth studying ----
-
-    @property
-    def pattern_matrix(self) -> np.ndarray:
-        """(len(all_words), len(hidden_words)) uint8 matrix, built once, on first access."""
-        if self._pattern is None:
-            self._pattern = self._build_pattern_matrix()
-        return self._pattern
-
-    def _build_pattern_matrix(self) -> np.ndarray:
-        guesses = self._to_codes(self.all_words)      # (G, 5) uint8 letter codes
-        answers = self._to_codes(self.hidden_words)   # (H, 5) uint8 letter codes
-        weights = (3 ** np.arange(WORD_LEN - 1, -1, -1)).astype(np.uint8)
-
-        # eq[g, h, i, j] = guess g's letter i == answer h's letter j
-        eq = guesses[:, None, :, None] == answers[None, :, None, :]
-        out = np.zeros((len(guesses), len(answers)), dtype=np.uint8)
-
-        for i in range(WORD_LEN):  # greens: same-position matches
-            m = eq[:, :, i, i]
-            out += m.astype(np.uint8) * (GREEN * weights[i])
-            keep = ~m[:, :, None]
-            eq[:, :, :, i] &= keep  # this answer letter is now used up
-            eq[:, :, i, :] &= keep  # this guess letter is now used up
-
-        for i in range(WORD_LEN):  # yellows: cross-position matches on what's left
-            for j in range(WORD_LEN):
-                if i == j:
-                    continue
-                m = eq[:, :, i, j]
-                out += m.astype(np.uint8) * (YELLOW * weights[i])
-                keep = ~m[:, :, None]
-                eq[:, :, :, j] &= keep
-                eq[:, :, i, :] &= keep
-
-        return out.astype(np.uint8)
-
-    @staticmethod
-    def _to_codes(words: np.ndarray) -> np.ndarray:
-        return np.array([[ord(c) for c in w] for w in words], dtype=np.uint8)
-
-    # ---- entropy / guessing ----
-
-    def entropies(self) -> np.ndarray:
-        sub = self.pattern_matrix[:, self._alive]          # triggers the lazy build on first call
-        n_alive = sub.shape[1]
-        counts = np.zeros((len(self.all_words), N_PATTERNS), dtype=np.int32)
-        rows = np.repeat(np.arange(len(self.all_words)), n_alive)
-        np.add.at(counts, (rows, sub.ravel()), 1)
-        probas = (counts / n_alive).astype(np.float32)     # float32 from here on, no upcast warning
-        log_probas = np.log2(probas, where=probas > 0, out=np.zeros_like(probas))
-        return -np.sum(probas * log_probas, axis=1)
-
-    def guess(self) -> str:
-        candidates = self.hidden_words[self._alive]
-        if len(candidates) == 1:
-            return candidates[0]  # nothing left to learn -- just guess it
-        return self.all_words[np.argmax(self.entropies())]
-
-    def update(self, hyp: str, tiles: str) -> None:
-        p = int(tiles, 3)
-        row = self.pattern_matrix[self._word_to_idx[hyp]]
-        self._alive &= row == p
+    def update(self, hyp, tiles):
+        code, h = int(tiles, 3), encode([hyp])
+        self.cols = self.cols[patterns(h, encode(self.hidden[self.cols]))[0] == code]
+        self.rows = self.rows[patterns(h, self.word_codes[self.rows])[0] == code]
 
 
 if __name__ == "__main__":
-    solver = WordleSolver()
-    answer = np.random.choice(solver.hidden_words)
-
     start = time.time()
+    solver = WordleSolver()
+    answer = np.random.choice(solver.hidden)  #'vomit' #
+
     for cnt in range(6):
         print(f"Round {cnt + 1}:")
         guess = solver.guess()
@@ -130,4 +82,5 @@ if __name__ == "__main__":
             print(f"The answer was {answer}.", "Failure", sep="\n")
             break
         solver.update(guess, tiles)
+
     print(f"Execution time: {time.time() - start:.2f}s")
